@@ -18,8 +18,8 @@ async; SetUserAgent, 0x1003; string userAgent
 async; OpenUrl, 0x1004; string url
 async; SetHtml, 0x1005; string url, string body
 async; ClickAt, 0x1007; int contentX, int contentY, int numClicks, int counter
-async; KeyDown, 0x1008; uint16_t key, uint16_t modifiers
-async; KeyUp, 0x1009; uint16_t key, uint16_t modifiers
+async; KeyDown, 0x1008; int key, int modifiers, int chr
+async; KeyUp, 0x1009; int key, int modifiers, int chr
 async; Forward, 0x100A; 
 async; Back, 0x100B;
 async; Reload, 0x100C;
