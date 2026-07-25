@@ -36,7 +36,9 @@ LICENSE@@@ */
 #include "YapServer.h"
 #include "YapProxy.h"
 
-static const int kMaxConnectTries = 5;
+static const int kMaxConnectTries = 50;
+/// Delay between message-socket connect attempts. 50 x 20ms gives the client ~1s to call listen().
+static const int kConnectRetryDelayUs = 20 * 1000;
 
 gboolean YapProxyIoFunction(GIOChannel* channel, GIOCondition condition, void* data);
 
@@ -75,6 +77,8 @@ YapProxy::YapProxy(YapServer* server, int cmdSocketFd, char* msgSocketPath, char
     , m_msgBuffer(0)
     , m_ioChannel(0)
     , m_ioSource(0)
+    , m_teardownSource(0)
+    , m_msgPeerGone(false)
     , m_inSyncMode(false)
     , m_terminate(false)
     , m_packetCommand(0)
@@ -136,22 +140,52 @@ YapProxy::YapProxy(YapServer* server, int cmdSocketFd, char* msgSocketPath, char
                 connected = true;
                 break;
             }
-            else if (errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT) {
 
-                fprintf(stderr, "Retrying connect. Error was: %s\n", strerror(errno));
-                connectTryCount++;
+            /* ECONNREFUSED/ENOENT are the interesting ones here and used to fall straight through to
+             * the give-up branch. The client creates its message socket and calls listen() a moment
+             * after it connects to our command socket, so the server can easily get here first: the
+             * path exists (or doesn't yet) but nothing is accepting, which is exactly ECONNREFUSED /
+             * ENOENT. Treating that as fatal on the first attempt loses the race and leaves the page
+             * permanently unable to send messages.
+             *
+             * The old loop also had no delay at all, so its five tries were spent within a few
+             * microseconds - far too fast to let the peer finish listening. Back off between tries. */
+            if (errno == EAGAIN || errno == EINTR || errno == ETIMEDOUT
+                || errno == ECONNREFUSED || errno == ENOENT) {
+
+                if (++connectTryCount >= kMaxConnectTries)
+                    break;
+
+                fprintf(stderr, "Retrying connect (%d/%d). Error was: %s\n",
+                        connectTryCount, kMaxConnectTries, strerror(errno));
+
+                /* A stream unix socket cannot be re-connected after a failed connect() on some
+                 * kernels, so use a fresh fd for each attempt. */
+                ::close(m_msgSocketFd);
+                m_msgSocketFd = ::socket(PF_LOCAL, SOCK_STREAM, 0);
+                if (m_msgSocketFd == -1)
+                    break;
+
+                ::usleep(kConnectRetryDelayUs);
                 continue;
             }
-            else {
 
-                break;
-            }
+            break;
         }
 
         if (!connected) {
             fprintf(stderr, "Failed to connect to client's msg socket. Messages will not work\n");
-            ::close(m_msgSocketFd);
+            if (m_msgSocketFd != -1)
+                ::close(m_msgSocketFd);
             m_msgSocketFd = -1;
+
+            /* Do not keep a proxy that can never talk to its client. It used to survive here and
+             * silently swallow every outbound message for the life of the page, which looked exactly
+             * like a healthy-but-dead browser. Drop it instead so the client can connect again.
+             * clientConnected() has not run yet - the teardown is deferred to an idle callback, so it
+             * fires after the server has finished registering this proxy. */
+            m_msgPeerGone = true;
+            scheduleTeardown();
         }
         else {
             fprintf(stderr, "Connected to client socket\n");
@@ -166,6 +200,13 @@ YapProxy::~YapProxy()
 
     if (m_ioSource) {
         g_source_destroy(m_ioSource);
+    }
+    /* If a deferred teardown was scheduled but the command socket detached us first, cancel it -
+     * otherwise the idle callback would fire on a freed proxy. teardownIdleCb clears this pointer
+     * before deleting, so a teardown already in progress will not destroy its own source. */
+    if (m_teardownSource) {
+        g_source_destroy(m_teardownSource);
+        m_teardownSource = 0;
     }
     if (m_ioChannel) {
         g_io_channel_shutdown(m_ioChannel, TRUE, NULL);
@@ -263,13 +304,60 @@ void YapProxy::sendMessage()
             sent = writeSocket(m_msgSocketFd, (char*) m_packetMessage->buffer(), pktLen);
         }
         if (!sent) {
-            fprintf(stderr, "ERROR sending message, errno=%d.", errno);
+            int err = errno;
+            fprintf(stderr, "ERROR sending message, errno=%d (%s).\n", err, strerror(err));
+
+            /* A failed write to the message socket used to be logged and then ignored. That left the
+             * proxy alive but permanently mute: the client was gone, yet every message the server
+             * produced from then on was written to a dead fd and dropped. From the outside the engine
+             * looked perfectly healthy - process up, page object alive, memory flat - while the
+             * browser was a no-op until the whole engine was restarted.
+             *
+             * The command socket already handles this correctly (`goto Detached` -> clientDisconnected
+             * + delete), so mirror that for the message socket. EPIPE/ECONNRESET/ENOTCONN on a unix
+             * socket mean the peer is gone for good; there is nothing to retry.
+             *
+             * The teardown must be deferred: sendMessage() is called from deep inside command
+             * handling, so deleting the proxy here would return into freed memory. Schedule it on the
+             * server's main context instead and let the current call stack unwind first. */
+            if (err == EPIPE || err == ECONNRESET || err == ENOTCONN || err == EBADF) {
+                fprintf(stderr, "YAP: message peer is gone; detaching proxy\n");
+                ::close(m_msgSocketFd);
+                m_msgSocketFd = -1;
+                m_msgPeerGone = true;
+                scheduleTeardown();
+            }
         }
     }
-    else {
+    else if (!m_msgPeerGone) {
         // Save this message for later and send if socket is opened.
         m_queuedMessages.push(new Message(pktHeader, m_packetMessage->buffer(), pktLen));
     }
+    // else: peer already hung up - drop the message rather than queue it for a client that
+    // will never read it (the queue is only drained on connect, so it would grow without bound).
+}
+
+gboolean YapProxy::teardownIdleCb(gpointer data)
+{
+    YapProxy* proxy = static_cast<YapProxy*>(data);
+
+    // Clear first: the source is being dispatched, so the destructor must not destroy it.
+    proxy->m_teardownSource = 0;
+
+    proxy->m_server->clientDisconnected(proxy);
+    delete proxy;
+
+    return FALSE;
+}
+
+void YapProxy::scheduleTeardown()
+{
+    if (m_teardownSource)
+        return;
+
+    m_teardownSource = g_idle_source_new();
+    g_source_set_callback(m_teardownSource, (GSourceFunc) YapProxy::teardownIdleCb, this, NULL);
+    g_source_attach(m_teardownSource, g_main_loop_get_context(m_server->mainLoop()));
 }
 
 void YapProxy::ioFunction(GIOChannel* channel, GIOCondition condition)

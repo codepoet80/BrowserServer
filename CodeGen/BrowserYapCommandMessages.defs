@@ -60,6 +60,11 @@ async; GetImageInfoAtPoint, 0x111C; int queryNum, int pointX, int pointY
 async; IsInteractiveAtPoint, 0x111D; int queryNum, int pointX, int pointY
 async; GetElementInfoAtPoint, 0x111E; int queryNum, int pointX, int pointY
 async; SelectAll, 0x111F;
+# 0x1130/0x1131 were added straight to the generated Src/BrowserServerBase.cpp and to
+# BrowserServer.cpp, but never to this .defs. Regenerating the yap interface from here therefore
+# dropped both commands: the adapter still sent them and the server logged "Unknown async cmd".
+async; ExtendSelection, 0x1130; int whichEnd, int pointX, int pointY
+async; SetAutoplayWithSound, 0x1131; bool enable
 async; Copy, 0x1120; int queryNum
 async; Paste, 0x1121;
 async; Cut, 0x1122;

@@ -68,6 +68,8 @@ private:
     void ioFunction(GIOChannel* channel, GIOCondition condition);
     bool readSocket(int fd, char* buf, int len);
     bool writeSocket(int fd, char* buf, int len);
+    void scheduleTeardown();
+    static gboolean teardownIdleCb(gpointer data);
 
     YapServer*  m_server;
     int         m_cmdSocketFd;
@@ -80,7 +82,9 @@ private:
     uint8_t*    m_msgBuffer;    // unused now: m_packetMessage owns its growable write buffer
     GIOChannel* m_ioChannel;
     GSource*    m_ioSource;
+    GSource*    m_teardownSource; ///< Deferred self-teardown when the message peer goes away.
 
+    bool        m_msgPeerGone;    ///< Message socket peer hung up; drop outbound messages.
     bool        m_inSyncMode;
     bool        m_terminate;
     std::queue<Message*> m_queuedMessages; ///< Messages sent before connection go here.
