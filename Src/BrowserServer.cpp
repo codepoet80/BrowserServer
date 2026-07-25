@@ -341,13 +341,10 @@ BrowserServer::asyncCmdInspectUrlAtPoint(YapProxy* proxy, int32_t queryNum, int3
         return;
     }
 
-    QWebHitTestResult hitResult = pPage->hitTest(pointX, pointY);
-    QRect rect = hitResult.boundingRect();
-
-    msgInspectUrlAtPointResponse(proxy, queryNum, !hitResult.linkUrl().isEmpty(),
-        hitResult.linkUrl().toEncoded().constData(),
-        qPrintable(hitResult.linkText()),
-        rect.width(), rect.height(), rect.x(), rect.y());
+    /* Same as asyncCmdGetImageInfoAtPoint above: QtWebKit hit-testing does not exist in this port and
+     * these accessors linked to address 0. Use asyncCmdHitTest for the working async equivalent. */
+    (void)pPage; (void)pointX; (void)pointY;
+    msgInspectUrlAtPointResponse(proxy, queryNum, false, "", "", 0, 0, 0, 0);
 }
 
 void
@@ -1067,17 +1064,13 @@ BrowserServer::asyncCmdGetImageInfoAtPoint(YapProxy* proxy, int32_t queryNum, in
         return;
     }
 
-   QWebHitTestResult hitResult = pPage->hitTest(pointX, pointY);
-    bool succeeded = !hitResult.imageUrl().isEmpty();
-
-    msgGetImageInfoAtPointResponse(proxy, queryNum, succeeded,
-        hitResult.frame()->baseUrl().toEncoded().constData(),
-        hitResult.imageUrl().toEncoded().constData(),
-        qPrintable(hitResult.linkTitle().toString()),
-        qPrintable(hitResult.alternateText()),
-        hitResult.pixmap().width(),
-        hitResult.pixmap().height(),
-        "" /* FIXME: mimeType unkown */);
+    /* QWebHitTestResult is QtWebKit, which this port carries as headers only - every accessor below
+     * linked to address 0, so any caller crashed the engine outright. The WPE port's real hit-test is
+     * the ASYNC one (asyncCmdHitTest -> BrowserPage::hitTestAsync -> elementFromPoint JS), which is
+     * what the adapter's long-press and click paths use. This legacy synchronous command has no WPE
+     * implementation, so answer "nothing here" rather than crash. */
+    (void)pPage; (void)pointX; (void)pointY;
+    msgGetImageInfoAtPointResponse(proxy, queryNum, false, "", "", "", "", 0, 0, "");
 }
 
 void
@@ -1896,7 +1889,12 @@ void BrowserServer::shutdownBrowserServer()
 
 void BrowserServer::clearCache()
 {
-    QWebSettings::clearMemoryCaches ();
+    /* QWebSettings::clearMemoryCaches() is QtWebKit. In the WPE port QtWebKit is headers-only - there
+     * is no library behind it - so this call linked to address 0 and SIGSEGV'd the engine. It is not
+     * an obscure path: Preferences > Clear Cache reaches it via serviceCmdClearCache, the adapter can
+     * reach it via asyncCmdClearCache, and it also fires automatically when the device locale changes.
+     * BrowserPage::clearAllCaches() does the equivalent through WPE's website-data manager. */
+    BrowserPage::clearAllCaches();
 
     if (m_networkAccessManager->cache())
         m_networkAccessManager->cache()->clear();
