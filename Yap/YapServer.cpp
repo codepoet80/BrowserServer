@@ -42,6 +42,42 @@ static const int   kMaxConnections   = 100;
 // Minimum that is good for performance/power reasons and 32-bit (signed) counter overflow
 static const int kDeadlockTimeoutMinSecs = 10;
 
+/* How many consecutive "main loop stalled but the process is BUSY" intervals we tolerate before
+ * aborting anyway. A busy stall is a long GC / swap-in, which recovers; a busy *hang* (runaway loop)
+ * is still a hang, so we must not defer forever. */
+static const int kMaxBusyStalls = 4;
+
+/* Total CPU time (utime+stime) this process has burned, in clock ticks; -1 if unreadable.
+ * Used to tell a stalled-but-working main loop from a genuinely wedged one — see
+ * deadlockThreadTimerCallback. */
+static long readProcessCpuTicks()
+{
+    FILE* f = fopen("/proc/self/stat", "r");
+    if (!f)
+        return -1;
+
+    char buf[1024];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0)
+        return -1;
+    buf[n] = '\0';
+
+    /* Field 2 (comm) is parenthesised and may itself contain spaces/parens, so start parsing after
+     * the LAST ')' — everything from there is fixed-width fields. */
+    char* p = strrchr(buf, ')');
+    if (!p)
+        return -1;
+    p++;
+
+    /* state ppid pgrp session tty_nr tpgid flags minflt cminflt majflt cmajflt utime stime */
+    unsigned long utime = 0, stime = 0;
+    if (sscanf(p, " %*c %*d %*d %*d %*d %*d %*u %*lu %*lu %*lu %*lu %lu %lu", &utime, &stime) != 2)
+        return -1;
+
+    return (long)(utime + stime);
+}
+
 class YapServerDeadlockPriv
 {
 public:
@@ -64,6 +100,8 @@ private:
     GMainContext*   threadMainContext;
     GMainLoop*      threadMainLoop;
     GSource*        threadTimeoutSource;
+    long            lastCpuTicks;     // watchdog thread only
+    int             busyStalls;       // watchdog thread only
     static gboolean deadlockTimerCallback(gpointer data);
     static void*    deadlockThread(void *arg);
     static gboolean deadlockThreadTimerCallback(gpointer data);
@@ -93,6 +131,8 @@ YapServerDeadlockPriv::YapServerDeadlockPriv(int deadlockTimeoutMs)
     , threadMainContext(0)
     , threadMainLoop(0)
     , threadTimeoutSource(0)
+    , lastCpuTicks(-1)
+    , busyStalls(0)
 {
     if (deadlockTimeoutMs < kDeadlockTimeoutMinSecs * 1000) {
         g_warning("Attempted to set deadlock timeout to less than %d second minimum; "
@@ -210,11 +250,40 @@ gboolean YapServerDeadlockPriv::deadlockThreadTimerCallback(gpointer data)
    //g_debug("deadlockThreadTimerCallback: curCount: %d, lastCountSeen: %d, interval: %d", (int)curCount, (int)lastCountSeen, (int)interval);
 
    if (curCount <= lastCountSeen && curCount != 0) {
+
+       /* The main loop stopped ticking — but that ALONE does not prove a deadlock. A memory-pressure
+        * GC / swap-in stalls it for many seconds while the process is still doing real work, and
+        * aborting through one of those is exactly why the atlas wrapper had to raise -d to 10
+        * minutes... which in turn made the GPU wedge (atlas-wpe-env#3) look permanent to users,
+        * because this watchdog is the only thing that recovers it.
+        *
+        * Measured on-device 2026-08-03: a wedged BS burns ~0.6% CPU (7-10 ticks/30s, main thread
+        * parked in futex_wait_queue_me) while a GC stall pegs a core. So gate the abort on the
+        * process ALSO being idle. A busy stall buys more time (bounded, so a runaway busy loop is
+        * still caught); a wedge dies promptly and upstart respawns us. That makes a short -d safe. */
+       const long ticks = readProcessCpuTicks();
+       const long hz = (sysconf(_SC_CLK_TCK) > 0) ? sysconf(_SC_CLK_TCK) : 100;
+       const long busyTicks = ((long)interval / 1000) * hz / 4;   // >25% of one core over the interval
+       const long spent = (ticks >= 0 && d->lastCpuTicks >= 0) ? (ticks - d->lastCpuTicks) : -1;
+       d->lastCpuTicks = ticks;
+
+       // spent < 0 == we could not measure; give it the benefit of the doubt rather than abort blind.
+       if ((spent < 0 || spent > busyTicks) && d->busyStalls < kMaxBusyStalls) {
+           d->busyStalls++;
+           g_warning("Main loop stalled but process is busy (%ld cpu ticks in %dms, idle threshold %ld); "
+                     "deferring abort %d/%d", spent, interval, busyTicks, d->busyStalls, kMaxBusyStalls);
+           lastCountSeen = curCount;
+           return TRUE;
+       }
+
        // we're wedged so we give up and crash
-       g_critical("Deadlock detected; aborting!");
+       g_critical("Deadlock detected; aborting! (%ld cpu ticks in the last %dms)", spent, interval);
+       fflush(NULL);   // stdout/stderr are block-buffered into a log file; abort() would eat this
        abort();
    }
 
+   d->busyStalls = 0;
+   d->lastCpuTicks = readProcessCpuTicks();
    lastCountSeen = curCount;
 
    return TRUE;
